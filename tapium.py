@@ -1744,7 +1744,7 @@ def action_logcat(d: u2.Device, params: dict) -> dict:
     out = r.stdout.splitlines()
     needle = params.get("filter")
     if needle:
-        out = [l for l in out if needle.lower() in l.lower()]
+        out = [line for line in out if needle.lower() in line.lower()]
     return {"ok": True, "total_matching": len(out), "lines": out[-lines:]}
 
 

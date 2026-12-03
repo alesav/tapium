@@ -33,3 +33,8 @@ tapium = "tapium:main"
 
 [tool.setuptools]
 py-modules = ["tapium"]
+
+[tool.ruff.lint]
+# Pinned explicitly so a newer ruff (whose default rule set keeps growing) cannot break CI.
+# These are the long-standing ruff defaults: pycodestyle subset + pyflakes.
+select = ["E4", "E7", "E9", "F"]
