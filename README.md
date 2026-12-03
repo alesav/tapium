@@ -90,6 +90,13 @@ tapium '{"action":"wait_for","text":"Welcome back","timeout":15}'
 (Running from source instead of the installed command: swap `tapium` for
 `python tapium.py` in the examples above.)
 
+Replay a saved sequence in one call (compact result, secrets filled from a local file):
+
+```bash
+tapium '{"action":"run_steps","file":"recipe.json","vars_file":"config.json"}'
+# recipe.json: {"landmark":"Welcome back!","steps":[{"action":"tap","text":"Log in"},{"sleep":1}, ...]}
+```
+
 Every call prints one JSON object to stdout and exits `0` on success
 (`"ok": true`) or `1` on failure (`"ok": false, "error": "..."`).
 

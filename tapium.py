@@ -30,6 +30,13 @@ Actions:
     screenshot     {"action":"screenshot","path":"/tmp/screen.png"}
     dump_ui        {"action":"dump_ui"}
     screen_on      {"action":"screen_on"}
+    run_steps      {"action":"run_steps","steps":[{"action":"tap","text":"Log in"},{"sleep":1},...],"landmark":"Welcome back!"}
+                   {"action":"run_steps","file":"recipe.json","vars_file":"devbox.json"}   ← replay a saved recipe in ONE call
+                   ← runs the steps in order and returns only a compact result (per-step ok/error + the final
+                     screen's labels), not a screen dump per step. Stops at the first failure unless
+                     "stop_on_error":false. "landmark" = text that must be on screen at the end. A recipe file is
+                     {"steps":[...],"landmark":"..."}; ${a.b} in any string is filled from vars_file (dotted path),
+                     so passwords never appear on the command line or in the output.
     long_press     {"action":"long_press","text":"label"}  |  {"action":"long_press","coords":[x,y],"duration":3}
     multi_tap      {"action":"multi_tap","text":"label","count":2,"interval":0.05}   ← probe double-submit guards
     wait_for_any   {"action":"wait_for_any","texts":["Home","Error"],"timeout":6,"substring":false}
@@ -1748,6 +1755,144 @@ def action_logcat(d: u2.Device, params: dict) -> dict:
     return {"ok": True, "total_matching": len(out), "lines": out[-lines:]}
 
 
+# ── run_steps: replay a list of actions in one call ───────────────────────────
+_VAR = re.compile(r"\$\{([\w.\-]+)\}")
+
+
+def _lookup_var(data: dict, dotted: str):
+    cur = data
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            raise KeyError(dotted)
+        cur = cur[part]
+    if isinstance(cur, (dict, list)):
+        raise KeyError(dotted)
+    return str(cur)
+
+
+def _substitute(obj, variables: dict, used: list):
+    """Replace ${a.b} in every string of `obj` from `variables`; collect the substituted values in `used`."""
+    if isinstance(obj, str):
+        def rep(m):
+            val = _lookup_var(variables, m.group(1))
+            used.append(val)
+            return val
+        return _VAR.sub(rep, obj)
+    if isinstance(obj, list):
+        return [_substitute(x, variables, used) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _substitute(v, variables, used) for k, v in obj.items()}
+    return obj
+
+
+def _redact(text, secrets: list):
+    text = str(text)
+    for sec in secrets:
+        if sec:
+            text = text.replace(sec, "***")
+    return text
+
+
+def action_run_steps(d: u2.Device, params: dict) -> dict:
+    """
+    Replay a list of actions in ONE call, returning a compact result instead of a screen dump per step.
+
+        {"action":"run_steps","steps":[{"action":"tap","text":"Log in"},{"sleep":1},{"action":"tap","text":"Continue"}]}
+        {"action":"run_steps","file":"recipe.json","vars_file":"devbox.json","landmark":"Welcome back!"}
+
+    steps           list of action objects, same shape as a normal call. {"sleep": seconds} pauses.
+    file            JSON file {"steps":[...], "landmark":"..."} loaded instead of/in addition to `steps`
+                    (an explicit "steps"/"landmark" param wins).
+    vars_file       JSON file; ${a.b.c} inside any string is replaced by that dotted path. Unknown variable =
+                    error before anything runs. Substituted values are redacted from the output.
+    stop_on_error   default true: stop at the first failing step.
+    landmark        text that must be on screen after the steps (waits up to landmark_timeout, default 10s).
+    full_screen     true: also return the complete `screen` element list; default returns only `screen_labels`.
+
+    Returns {"ok","completed","total","results":[{"i","action","ok","error?"}],"screen_labels":[...],
+             "failed_at?","landmark_ok?"}. run_steps cannot be nested.
+    """
+    steps = params.get("steps")
+    landmark = params.get("landmark")
+    if params.get("file"):
+        try:
+            with open(params["file"], encoding="utf-8") as f:
+                recipe = json.load(f)
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"Could not read recipe file '{params['file']}': {e}"}
+        if steps is None:
+            steps = recipe.get("steps")
+        if landmark is None:
+            landmark = recipe.get("landmark")
+    if not isinstance(steps, list) or not steps:
+        return {"ok": False, "error": "run_steps requires a non-empty 'steps' list (or a 'file' containing one)"}
+
+    secrets: list = []
+    if params.get("vars_file"):
+        try:
+            with open(params["vars_file"], encoding="utf-8") as f:
+                variables = json.load(f)
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"Could not read vars_file '{params['vars_file']}': {e}"}
+        try:
+            steps = _substitute(steps, variables, secrets)
+            if isinstance(landmark, str):
+                landmark = _substitute(landmark, variables, secrets)
+        except KeyError as e:
+            return {"ok": False, "error": f"Unknown variable ${{{e.args[0]}}} in the steps (not found in vars_file)"}
+    elif any(_VAR.search(json.dumps(x)) for x in steps):
+        return {"ok": False, "error": "The steps use ${...} variables but no 'vars_file' was given"}
+
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict) or not ("action" in step or "sleep" in step):
+            return {"ok": False, "error": f"step {i} must be an object with an 'action' (or 'sleep')"}
+        if step.get("action") == "run_steps":
+            return {"ok": False, "error": f"step {i}: run_steps cannot be nested"}
+        if "action" in step and step["action"] not in ACTIONS:
+            return {"ok": False, "error": f"step {i}: unknown action '{step['action']}'"}
+
+    stop_on_error = params.get("stop_on_error", True)
+    results, failed_at = [], None
+    for i, step in enumerate(steps):
+        if "sleep" in step and "action" not in step:
+            time.sleep(float(step["sleep"]))
+            results.append({"i": i, "action": "sleep", "ok": True})
+            continue
+        args = {k: v for k, v in step.items() if k != "action"}
+        try:
+            r = ACTIONS[step["action"]](d, args)
+        except Exception as e:  # one broken step must not hide the earlier results
+            r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        entry = {"i": i, "action": step["action"], "ok": bool(r.get("ok"))}
+        if not entry["ok"]:
+            entry["error"] = _redact(r.get("error", "failed"), secrets)
+            if failed_at is None:
+                failed_at = i
+        results.append(entry)
+        if not entry["ok"] and stop_on_error:
+            break
+
+    out = {"ok": failed_at is None, "completed": sum(1 for r in results if r["ok"]), "total": len(steps), "results": results}
+    if failed_at is not None:
+        out["failed_at"] = failed_at
+    if landmark and (failed_at is None or not stop_on_error):
+        w = _wait_for_labels(d, [landmark], float(params.get("landmark_timeout", 10)))
+        out["landmark_ok"] = w["ok"]
+        out["ok"] = out["ok"] and w["ok"]
+        if not w["ok"]:
+            out["landmark_error"] = f"'{_redact(landmark, secrets)}' not on screen"
+    screen = _parse_ui(d)
+    labels = []
+    for e in screen:
+        t = _redact(e["text"], secrets)
+        if t not in labels:
+            labels.append(t)
+    out["screen_labels"] = labels[:60]
+    if params.get("full_screen"):
+        out["screen"] = screen
+    return out
+
+
 # ── dispatcher ────────────────────────────────────────────────────────────────
 ACTIONS = {
     "tap":            action_tap,
@@ -1775,6 +1920,7 @@ ACTIONS = {
     "open_url":       action_open_url,
     "restart_app":    action_restart_app,
     "logcat":         action_logcat,
+    "run_steps":      action_run_steps,
 }
 
 

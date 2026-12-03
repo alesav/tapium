@@ -7,6 +7,8 @@ dependent — lower value to unit test) but cover the core tap/type/swipe/
 wait_for surface plus every action's own input-validation error paths.
 """
 
+import json as _json
+
 from conftest import FakeDevice, FakeUIObject
 import tapium
 
@@ -382,3 +384,83 @@ def test_logcat_filters_tails_and_validates_level(monkeypatch):
     assert r["ok"] is True and r["total_matching"] == 2 and r["lines"] == ["c ReactNativeJS again"]
     assert tapium.action_logcat(FakeDevice(), {"level": "Z"})["ok"] is False
     assert tapium.action_logcat(FakeDevice(), {"clear": True})["cleared"] is True
+
+
+# ── run_steps ─────────────────────────────────────────────────────────────────
+
+
+def _screen(*labels):
+    nodes = "".join(f'<node text="{t}" class="android.widget.TextView" bounds="[0,0][10,10]" />' for t in labels)
+    return f"<hierarchy>{nodes}</hierarchy>"
+
+
+def test_run_steps_runs_in_order_and_returns_a_compact_result():
+    d = FakeDevice(xml=_screen("Home", "Home", "Menu"))
+    r = tapium.action_run_steps(d, {"steps": [{"action": "tap", "coords": [1, 2]}, {"action": "tap", "coords": [3, 4]}]})
+    assert r["ok"] is True and r["completed"] == 2 and r["total"] == 2
+    assert [c for c in d.calls if c[0] == "click"] == [("click", 1, 2), ("click", 3, 4)]
+    assert r["screen_labels"] == ["Home", "Menu"]               # de-duplicated labels, not element dicts
+    assert "screen" not in r and all("screen" not in x for x in r["results"])
+    assert "screen" in tapium.action_run_steps(d, {"steps": [{"action": "tap", "coords": [1, 2]}], "full_screen": True})
+
+
+def test_run_steps_stops_at_first_failure_unless_told_otherwise():
+    d = FakeDevice(xml=_screen("Home"))
+    steps = [{"action": "tap", "text": "Missing"}, {"action": "tap", "coords": [9, 9]}]
+    r = tapium.action_run_steps(d, {"steps": steps})
+    assert r["ok"] is False and r["failed_at"] == 0 and len(r["results"]) == 1
+    assert "not found" in r["results"][0]["error"]
+    assert ("click", 9, 9) not in d.calls
+    r = tapium.action_run_steps(d, {"steps": steps, "stop_on_error": False})
+    assert r["ok"] is False and len(r["results"]) == 2 and r["results"][1]["ok"] is True
+    assert ("click", 9, 9) in d.calls
+
+
+def test_run_steps_landmark_and_sleep(monkeypatch):
+    slept = []
+    monkeypatch.setattr(tapium.time, "sleep", lambda s: slept.append(s))
+    d = FakeDevice(xml=_screen("Welcome back!"))
+    r = tapium.action_run_steps(d, {"steps": [{"sleep": 1.5}, {"action": "tap", "coords": [1, 1]}], "landmark": "Welcome back!"})
+    assert r["ok"] is True and r["landmark_ok"] is True and 1.5 in slept
+    r = tapium.action_run_steps(d, {"steps": [{"action": "tap", "coords": [1, 1]}], "landmark": "Nope", "landmark_timeout": 0})
+    assert r["ok"] is False and r["landmark_ok"] is False and "Nope" in r["landmark_error"]
+
+
+def test_run_steps_validation():
+    d = FakeDevice()
+    assert "non-empty" in tapium.action_run_steps(d, {})["error"]
+    assert "unknown action" in tapium.action_run_steps(d, {"steps": [{"action": "nope"}]})["error"]
+    assert "nested" in tapium.action_run_steps(d, {"steps": [{"action": "run_steps", "steps": []}]})["error"]
+    assert "must be an object" in tapium.action_run_steps(d, {"steps": ["tap"]})["error"]
+    assert "no 'vars_file'" in tapium.action_run_steps(d, {"steps": [{"action": "input_text", "text": "${users.default.email}"}]})["error"]
+
+
+def test_run_steps_recipe_file_with_vars_never_leaks_the_secret(tmp_path):
+    secret = "Sup3r$ecret-pw"
+    (tmp_path / "devbox.json").write_text(_json.dumps({"users": {"default": {"email": "a@b.c", "password": secret}}}))
+    (tmp_path / "recipe.json").write_text(_json.dumps({
+        "steps": [{"action": "input_text", "field": "Password", "text": "${users.default.password}"}],
+        "landmark": "Done"}))
+    d = FakeDevice(xml=_screen("Done"))
+    r = tapium.action_run_steps(d, {"file": str(tmp_path / "recipe.json"), "vars_file": str(tmp_path / "devbox.json")})
+    # no field named Password on the fake screen -> the step fails, but the error must not contain the secret
+    assert secret not in _json.dumps(r)
+    r2 = tapium.action_run_steps(d, {"file": str(tmp_path / "recipe.json"), "vars_file": str(tmp_path / "devbox.json"), "stop_on_error": False})
+    assert secret not in _json.dumps(r2)
+
+
+def test_run_steps_secret_is_typed_but_redacted_from_errors(tmp_path):
+    secret = "Sup3r$ecret-pw"
+    (tmp_path / "v.json").write_text(_json.dumps({"p": {"w": secret}}))
+    d = FakeDevice(xml=_screen("x"))
+    r = tapium.action_run_steps(d, {"vars_file": str(tmp_path / "v.json"), "steps": [{"action": "tap", "text": "go ${p.w}"}]})
+    assert r["ok"] is False and "***" in r["results"][0]["error"] and secret not in _json.dumps(r)
+
+
+def test_run_steps_variable_errors_happen_before_anything_runs(tmp_path):
+    (tmp_path / "v.json").write_text(_json.dumps({"a": {"b": "x"}}))
+    d = FakeDevice()
+    r = tapium.action_run_steps(d, {"vars_file": str(tmp_path / "v.json"), "steps": [{"action": "tap", "coords": [1, 1]}, {"action": "tap", "text": "${a.nope}"}]})
+    assert r["ok"] is False and "a.nope" in r["error"] and not [c for c in d.calls if c[0] == "click"]
+    assert "Could not read" in tapium.action_run_steps(d, {"steps": [{"action": "tap", "coords": [1, 1]}], "vars_file": str(tmp_path / "missing.json")})["error"]
+    assert "Could not read recipe" in tapium.action_run_steps(d, {"file": str(tmp_path / "missing.json")})["error"]

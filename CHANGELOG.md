@@ -5,6 +5,15 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- `run_steps`: replay a list of actions (or a saved recipe file) in ONE call and get back a compact result:
+  per-step ok/error and the final screen's labels, instead of a screen dump per step. Stops at the first
+  failure (`stop_on_error:false` to continue), optional `landmark` check at the end, `{"sleep": n}` pauses.
+  `${a.b}` placeholders in a recipe are filled from a `vars_file` (dotted path), so passwords never appear
+  on the command line or in the output (substituted values are also redacted from errors).
+
 ## [0.2.1] - 2026-12-03
 
 ### Fixed
