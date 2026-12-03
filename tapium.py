@@ -30,12 +30,27 @@ Actions:
     screenshot     {"action":"screenshot","path":"/tmp/screen.png"}
     dump_ui        {"action":"dump_ui"}
     screen_on      {"action":"screen_on"}
+    long_press     {"action":"long_press","text":"label"}  |  {"action":"long_press","coords":[x,y],"duration":3}
+    multi_tap      {"action":"multi_tap","text":"label","count":2,"interval":0.05}   ← probe double-submit guards
+    wait_for_any   {"action":"wait_for_any","texts":["Home","Error"],"timeout":6,"substring":false}
+    find_nodes     {"action":"find_nodes","className":"ImageView","min_width":600}  ← incl. unlabeled views
+    open_url       {"action":"open_url","url":"https://...","package":"com.example.app"}   ← deep link / browser
+    restart_app    {"action":"restart_app","package":"com.example.app"}   ← force-stop + relaunch, KEEPS data
+    logcat         {"action":"logcat","lines":200,"filter":"MyApp","level":"E"}  |  {"action":"logcat","clear":true}
     tap_selector   {"action":"tap_selector","className":"...","instance":2}
     reset_app      {"action":"reset_app","package":"com.example.app"}
                    {"action":"reset_app","package":"com.example.app","landmark_text":"Welcome"}
     uninstall_app  {"action":"uninstall_app","package":"com.example.app"}
+    launch_app     {"action":"launch_app","package":"com.google.android.apps.maps"}
+                   {"action":"launch_app","package":"com.example.app","wait_for":"Home","timeout":10}
+                   ← just opens an already-installed app; use reset_app instead
+                     if you also want to clear its data first
     install_app    {"action":"install_app","apk_path":"/path/to/app.apk"}
                    {"action":"install_app","apk_path":"...","package":"com.example.app","launch":true}
+                   {"action":"install_app","name":"Pinterest"}                    ← installs from Google Play
+                   {"action":"install_app","name":"Pinterest","launch":true}
+    Taps (tap, long_press, multi_tap, tap_selector) also accept an optional wait after the action:
+                   "wait_for":"label"  or  "wait_for_any":["a","b"]  plus "wait_timeout", "wait_substring"
     set_location   {"action":"set_location","lat":51.919495,"lon":4.475682}
                    {"action":"set_location","stop":true}
                    ← requires a mock-location app installed and selected under
@@ -51,15 +66,17 @@ import json
 import time
 import re
 import subprocess
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 import uiautomator2 as u2
 
 # ── constants ────────────────────────────────────────────────────────────────
-DEFAULT_IDLE_TIMEOUT    = 2.0   # seconds to wait for UI to go idle after action
-DEFAULT_ELEMENT_TIMEOUT = 8.0   # seconds to wait for an element to appear
-SCREEN_SETTLE_SLEEP     = 0.1   # short sleep after idle before dumping (renders)
-DEFAULT_INSTALL_TIMEOUT = 180   # seconds to wait for an `adb install` to finish
+DEFAULT_IDLE_TIMEOUT       = 2.0   # seconds to wait for UI to go idle after action
+DEFAULT_ELEMENT_TIMEOUT    = 8.0   # seconds to wait for an element to appear
+SCREEN_SETTLE_SLEEP        = 0.1   # short sleep after idle before dumping (renders)
+DEFAULT_INSTALL_TIMEOUT    = 180   # seconds to wait for an `adb install` to finish
+DEFAULT_PLAY_STORE_TIMEOUT = 120   # seconds to wait for a Play Store install to finish
 
 
 # ── device connection ─────────────────────────────────────────────────────────
@@ -211,13 +228,13 @@ def action_tap(d: u2.Device, params: dict) -> dict:
         d.click(cx, cy)
         wait_idle(d)
 
-        return {"ok": True, "tapped": label, "coords": [cx, cy], "screen": _parse_ui(d)}
+        return _apply_post_tap_wait(d, params, {"ok": True, "tapped": label, "coords": [cx, cy], "screen": _parse_ui(d)})
 
     elif "coords" in params:
         x, y = params["coords"]
         d.click(x, y)
         wait_idle(d)
-        return {"ok": True, "tapped": [x, y], "screen": _parse_ui(d)}
+        return _apply_post_tap_wait(d, params, {"ok": True, "tapped": [x, y], "screen": _parse_ui(d)})
 
     return {"ok": False, "error": "tap requires 'text' or 'coords'"}
 
@@ -652,6 +669,60 @@ def action_uninstall_app(d: u2.Device, params: dict) -> dict:
         return {"ok": False, "error": str(e), "package": package}
 
 
+def action_launch_app(d: u2.Device, params: dict) -> dict:
+    """
+    Launch an already-installed app by package name — the direct "just
+    open this app" action, as opposed to reset_app (which also clears
+    app data first) or install_app's launch:true (which only fires right
+    after an install completes).
+
+    Usage:
+        {"action":"launch_app","package":"com.google.android.apps.maps"}
+        {"action":"launch_app","package":"com.example.app","wait_for":"Home","timeout":10}
+
+    If `wait_for` is given, waits (up to `timeout`, default 8s) for that
+    text to appear before returning, and reports ok=false if it never
+    does. Without it, this just launches the app, waits for the UI to
+    settle, and returns the resulting screen for the caller to inspect.
+    """
+    package       = params.get("package")
+    wait_for_text = params.get("wait_for")
+    timeout       = float(params.get("timeout", DEFAULT_ELEMENT_TIMEOUT))
+
+    if not package:
+        return {"ok": False, "error": "launch_app requires 'package'"}
+
+    # Best-effort existence check — a diagnostic, not a hard gate: if the
+    # `pm list packages` probe itself fails for some reason, don't block
+    # the actual launch attempt on that.
+    try:
+        if package not in _installed_packages():
+            return {"ok": False, "error": f"'{package}' is not installed on this device", "package": package}
+    except Exception:
+        pass
+
+    try:
+        d.app_start(package)
+    except Exception as e:
+        return {"ok": False, "error": str(e), "package": package}
+
+    if wait_for_text:
+        el = d(text=wait_for_text)
+        appeared = el.wait(timeout=timeout)
+        wait_idle(d)
+        if not appeared:
+            return {
+                "ok": False,
+                "error": f"App launched but '{wait_for_text}' not found within {timeout}s",
+                "package": package,
+                "screen": _parse_ui(d),
+            }
+        return {"ok": True, "package": package, "screen": _parse_ui(d)}
+
+    wait_idle(d)
+    return {"ok": True, "package": package, "screen": _parse_ui(d)}
+
+
 def _dismiss_install_dialog(d: u2.Device, max_rounds: int = 3, settle: float = 1.0) -> list:
     """
     Best-effort dismissal of any on-device install confirmation dialog that
@@ -701,10 +772,264 @@ def _dismiss_install_dialog(d: u2.Device, max_rounds: int = 3, settle: float = 1
     return tapped
 
 
+def _installed_packages() -> set:
+    """Snapshot of installed package names, via `adb shell pm list packages`."""
+    try:
+        out = subprocess.run(
+            ["adb", "shell", "pm", "list", "packages"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return {
+            line.split(":", 1)[1].strip()
+            for line in out.stdout.splitlines()
+            if line.startswith("package:")
+        }
+    except Exception:
+        return set()
+
+
+# Text fragments that only ever appear on an app's own Play Store detail
+# page (ratings, screenshots, Q&A) — never on a sponsored/suggested card
+# for a different app. Used as a second signal alongside the toolbar
+# title, so a page with no real result (title echoes the query, but the
+# only content is an unrelated ad) doesn't get treated as a match.
+_DETAIL_PAGE_MARKERS = ("Screenshot", "Content rating", "Average rating", "Ask Play about this app")
+
+
+def _on_app_detail_page(root, name: str) -> bool:
+    """
+    True once Play Store's app-bar title — a single-line TextView, stable
+    across dumps unlike list-item text (see `_primary_install_button`) —
+    matches `name`, AND the page shows at least one detail-page-only
+    marker. Confirms we've actually landed on `name`'s own detail page,
+    not e.g. a "no results" page where only an unrelated ad rendered.
+    """
+    target = name.strip().casefold()
+    title_matches = False
+    has_detail_marker = False
+    for node in root.iter():
+        text = node.attrib.get("text", "").strip()
+        if not text:
+            continue
+        if text.casefold() == target:
+            title_matches = True
+        elif any(marker in text for marker in _DETAIL_PAGE_MARKERS):
+            has_detail_marker = True
+    return title_matches and has_detail_marker
+
+
+def _primary_install_button(root):
+    """
+    Among all Install/Open buttons currently rendered, return the
+    bottom-most one (largest y-center).
+
+    Play Store frequently injects a sponsored ad for a *different* app —
+    sometimes with its own Install/Open button — above the actual result,
+    even on the target app's own detail page (observed: searching
+    "Snapchat" showed a sponsored "Tango" ad, complete with its own
+    button, above Snapchat's own listing). Blindly tapping the first
+    Install/Open text found on screen risks installing the wrong app.
+    Ads and "suggested for you" placements are always inserted above the
+    page's own subject on a detail page reached via an exact-name search
+    — never below it, since the entire point of paid placement is
+    maximum visibility — so once `_on_app_detail_page` has confirmed
+    we're on the right page at all, the bottom-most button is reliably
+    the page's own CTA rather than an ad's.
+
+    (The per-app title/publisher card text itself is not used for this —
+    it comes and goes between otherwise-identical dumps, seemingly a
+    Play Store accessibility-tree quirk, while these leaf buttons render
+    consistently.)
+
+    Returns (status, node) — status is "install"/"open"/None; node is set
+    only for "install" (nothing to tap for "open" — already installed).
+    """
+    best = None  # (center_y, status, node)
+    for node in root.iter():
+        label = node.attrib.get("text", "").strip()
+        if label not in ("Install", "Open"):
+            continue
+        center = _bounds_center(node.attrib.get("bounds", ""))
+        if center is None:
+            continue
+        if best is None or center[1] > best[0]:
+            best = (center[1], "open" if label == "Open" else "install", node)
+
+    if best is None:
+        return None, None
+    _, status, node = best
+    return status, (node if status == "install" else None)
+
+
+def _app_card_button(d: u2.Device, name: str) -> dict:
+    """
+    Find the Install/Open button belonging specifically to `name`'s own
+    Play Store detail page — not just any Install/Open button visible on
+    screen. See `_on_app_detail_page` and `_primary_install_button` for
+    why this needs two signals instead of a single text match.
+
+    Returns {"status": "install"|"open"|None, "node": <button or None>}.
+    `status` is None if `name`'s own detail page hasn't appeared yet.
+    """
+    xml = d.dump_hierarchy()
+    root = ET.fromstring(xml)
+
+    if not _on_app_detail_page(root, name):
+        return {"status": None, "node": None}
+
+    status, node = _primary_install_button(root)
+    return {"status": status, "node": node}
+
+
+def _play_store_open_app_page(d: u2.Device, name: str, timeout: float = 20.0) -> dict:
+    """
+    Open Google Play's search for `name` via a `market://` deep link and
+    wait until `name`'s own app card (with its Install/Open button) is
+    visible — not just any app card, since a sponsored ad for a different
+    app can render above the real result.
+
+    The intent is pinned to `-p com.android.vending` (Google Play's package)
+    rather than left to resolve generically — on devices with more than one
+    app store installed (e.g. MIUI, which bundles GetApps), an unpinned
+    `market://` intent can silently open the OEM store instead of Google
+    Play, or a "select an app market" chooser. Pinning the package
+    sidesteps both.
+
+    Returns {"ok": True} once `name`'s card is found, else an error dict
+    with the current screen for diagnostics.
+    """
+    query = urllib.parse.quote(name)
+    try:
+        subprocess.run(
+            ["adb", "shell", "am", "start", "-a", "android.intent.action.VIEW",
+             "-d", f"market://search?q={query}", "-p", "com.android.vending"],
+            timeout=10, capture_output=True,
+        )
+    except Exception as e:
+        return {"ok": False, "error": f"Could not launch Play Store: {e}"}
+
+    time.sleep(2)
+    wait_idle(d)
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _app_card_button(d, name)["status"] is not None:
+            return {"ok": True}
+        time.sleep(1)
+
+    return {
+        "ok": False,
+        "error": f"Could not reach an app page for '{name}' within {timeout}s",
+        "screen": _parse_ui(d),
+    }
+
+
+# How far (px) an "Open" button can be from the row we tapped Install on
+# and still count as the same app's card finishing — generous enough to
+# absorb minor reflow, but well short of the ~500px gap observed between
+# a sponsored ad's row and the real result's row on the same page.
+_SAME_ROW_TOLERANCE = 250
+
+
+def _open_button_near(root, y: int, tolerance: int = _SAME_ROW_TOLERANCE) -> bool:
+    """True if an 'Open' button is rendered within `tolerance`px of `y`."""
+    for node in root.iter():
+        if node.attrib.get("text", "").strip() != "Open":
+            continue
+        center = _bounds_center(node.attrib.get("bounds", ""))
+        if center is not None and abs(center[1] - y) <= tolerance:
+            return True
+    return False
+
+
+def _install_app_by_name(d: u2.Device, params: dict) -> dict:
+    """
+    Install an app from Google Play by its display name (rather than a
+    local APK) — drives the Play Store UI: search deep link → app page →
+    tap Install → poll until it finishes.
+
+    The caller only supplies a display name, not a package id, so the
+    installed package is recovered by diffing `pm list packages` from
+    before the install to after.
+    """
+    name      = params["name"]
+    launch    = params.get("launch", False)
+    timeout_s = float(params.get("timeout", DEFAULT_PLAY_STORE_TIMEOUT))
+
+    before = _installed_packages()
+
+    opened = _play_store_open_app_page(d, name)
+    if not opened.get("ok"):
+        return opened
+
+    result = _app_card_button(d, name)
+    if result["status"] == "open":
+        return {"ok": True, "name": name, "package": None, "alreadyInstalled": True}
+    if result["status"] != "install":
+        return {
+            "ok": False,
+            "error": f"Found an app page for '{name}' but no Install/Open button on its card",
+            "screen": _parse_ui(d),
+        }
+
+    center = _bounds_center(result["node"].attrib.get("bounds", ""))
+    if not center:
+        return {
+            "ok": False,
+            "error": f"Found '{name}' but could not parse its Install button bounds",
+            "screen": _parse_ui(d),
+        }
+    button_y = center[1]
+    d.click(*center)
+    wait_idle(d)
+
+    # From here on, "is this app done" is anchored to the row we tapped —
+    # not just any Open button on the page, which is exactly what caused
+    # a sponsored ad's already-installed "Open" button (rendered higher
+    # up, e.g. a "Tango" ad while searching "Snapchat") to be mistaken
+    # for the real app finishing before it actually had.
+    package  = None
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        new_packages = _installed_packages() - before
+        if new_packages:
+            package = sorted(new_packages)[0]
+            break
+        xml = d.dump_hierarchy()
+        if _open_button_near(ET.fromstring(xml), button_y):
+            break  # this row (not some other app's) now shows Open
+        time.sleep(2)
+    else:
+        return {
+            "ok": False,
+            "error": f"Install of '{name}' did not complete within {timeout_s}s",
+            "screen": _parse_ui(d),
+        }
+
+    response = {"ok": True, "name": name, "package": package}
+
+    if launch:
+        launch_pkg = package or params.get("package")
+        if not launch_pkg:
+            response["launchError"] = "Could not determine package to launch"
+        else:
+            try:
+                d.app_start(launch_pkg)
+                wait_idle(d, timeout=3)
+                response["screen"] = _parse_ui(d)
+            except Exception as e:
+                response["launchError"] = str(e)
+
+    return response
+
+
 def action_install_app(d: u2.Device, params: dict) -> dict:
     """
-    Install (or upgrade) an APK via `adb install -r`, polling the device's
-    UI concurrently to dismiss any on-device install confirmation dialog
+    Install (or upgrade) an app, either from a local APK or from Google
+    Play by display name.
+
+    From a local APK, via `adb install -r`, polling the device's UI
+    concurrently to dismiss any on-device install confirmation dialog
     while the blocking `adb install` call is still in flight. This matters
     because polling only AFTER the call returns is too late — ADB gives up
     first with something like INSTALL_FAILED_USER_RESTRICTED on OEM skins
@@ -720,15 +1045,39 @@ def action_install_app(d: u2.Device, params: dict) -> dict:
     plain `adb install -r` would fail with a signature mismatch.
     `launch`, if true, starts `package` after a successful install and
     waits briefly for the UI to settle before returning the screen dump.
+
+    Requires "Install via USB" enabled in Developer options (separate
+    from "USB debugging") — without it, `adb install` can hang or fail
+    with something like INSTALL_FAILED_USER_RESTRICTED, especially on
+    OEM skins like MIUI that enforce it strictly. Not needed for the
+    Google Play `name` flow below, since that never calls `adb install`.
+
+    From Google Play, via `name` instead of `apk_path` — drives the Play
+    Store app itself (search → app page → Install), for cases where no
+    APK is on hand:
+
+        {"action":"install_app","name":"Pinterest"}
+        {"action":"install_app","name":"Pinterest","launch":true}
+
+    Since `name` is a display name rather than a package id, the actual
+    package is recovered by diffing installed packages before/after —
+    exposed as `package` in the response.
     """
     apk_path        = params.get("apk_path")
+    name            = params.get("name")
     package         = params.get("package")
     launch          = params.get("launch", False)
     reinstall_first = params.get("reinstall_first", False)
     timeout_s       = float(params.get("timeout", DEFAULT_INSTALL_TIMEOUT))
 
-    if not apk_path:
-        return {"ok": False, "error": "install_app requires 'apk_path'"}
+    if not apk_path and not name:
+        return {"ok": False, "error": "install_app requires 'apk_path' or 'name'"}
+    if apk_path and name:
+        return {"ok": False, "error": "install_app takes either 'apk_path' or 'name', not both"}
+
+    if name:
+        return _install_app_by_name(d, params)
+
     if reinstall_first and not package:
         return {"ok": False, "error": "reinstall_first requires 'package'"}
 
@@ -1152,6 +1501,253 @@ def run_setup() -> dict:
     return result
 
 
+# ── waiting helpers shared by wait_for_any and the optional post-tap wait ────
+def _wait_for_labels(d: u2.Device, candidates: list, timeout: float,
+                     interval: float = 0.3, substring: bool = False) -> dict:
+    """Poll the UI in-process until any label in `candidates` appears, or timeout."""
+    lowered = [c.lower() for c in candidates]
+
+    def match_in(elements):
+        for el in elements:
+            label = el.get("text", "")
+            if substring:
+                low = label.lower()
+                m = next((c for c, lc in zip(candidates, lowered) if lc in low), None)
+            else:
+                m = label if label in candidates else None
+            if m is not None:
+                return label, m
+        return None
+
+    deadline = time.time() + timeout
+    while True:
+        elements = _parse_ui(d)
+        hit = match_in(elements)
+        if hit:
+            wait_idle(d)
+            return {"ok": True, "found": hit[0], "matched": hit[1], "screen": _parse_ui(d)}
+        if time.time() >= deadline:
+            if not elements:  # an empty tree right at the deadline is usually a mid-transition blank frame
+                time.sleep(interval)
+                elements = _parse_ui(d)
+                hit = match_in(elements)
+                if hit:
+                    return {"ok": True, "found": hit[0], "matched": hit[1], "screen": elements}
+            return {"ok": False, "error": f"none of {candidates} appeared within {timeout}s", "screen": elements}
+        time.sleep(interval)
+
+
+def _apply_post_tap_wait(d: u2.Device, params: dict, result: dict) -> dict:
+    """If the caller passed 'wait_for' (label) or 'wait_for_any' (list), block until it appears
+    and merge the fresher screen into `result`; the wait outcome gates 'ok'."""
+    wait_for = params.get("wait_for")
+    wait_for_any = params.get("wait_for_any")
+    if not wait_for and not wait_for_any:
+        return result
+    candidates = wait_for_any if wait_for_any else [wait_for]
+    w = _wait_for_labels(d, candidates, float(params.get("wait_timeout", DEFAULT_ELEMENT_TIMEOUT)),
+                         float(params.get("wait_interval", 0.3)), bool(params.get("wait_substring", False)))
+    result["waited_for"] = w.get("matched") or w.get("found")
+    result["wait_ok"] = w["ok"]
+    if not w["ok"]:
+        result["wait_error"] = w["error"]
+    result["screen"] = w["screen"]
+    result["ok"] = result["ok"] and w["ok"]
+    return result
+
+
+def _label_center(d: u2.Device, label: str):
+    """(cx, cy, None) for an on-screen label, or (None, None, error_dict)."""
+    node = _find_element(d, label)
+    if node is None:
+        return None, None, {"ok": False, "error": f"Element '{label}' not found on screen"}
+    bounds = node.attrib.get("bounds", "")
+    center = _bounds_center(bounds)
+    if center is None:
+        return None, None, {"ok": False, "error": f"Could not parse bounds '{bounds}' for '{label}'"}
+    return center[0], center[1], None
+
+
+def action_long_press(d: u2.Device, params: dict) -> dict:
+    """
+    Press, hold for 'duration' seconds (default 3), release — context menus, drag-start affordances,
+    map long-press and anything a plain tap won't trigger.
+
+        {"action":"long_press","coords":[540,1200]}
+        {"action":"long_press","text":"label","duration":2,"wait_for":"Context menu"}
+    """
+    duration = float(params.get("duration", 3.0))
+    if "text" in params:
+        label = params["text"]
+        cx, cy, err = _label_center(d, label)
+        if err:
+            return err
+        d.long_click(cx, cy, duration=duration)
+        wait_idle(d)
+        return _apply_post_tap_wait(d, params, {"ok": True, "long_pressed": label, "coords": [cx, cy],
+                                                "duration": duration, "screen": _parse_ui(d)})
+    if "coords" in params:
+        x, y = params["coords"]
+        d.long_click(x, y, duration=duration)
+        wait_idle(d)
+        return _apply_post_tap_wait(d, params, {"ok": True, "long_pressed": [x, y],
+                                                "duration": duration, "screen": _parse_ui(d)})
+    return {"ok": False, "error": "long_press requires 'text' or 'coords'"}
+
+
+def action_multi_tap(d: u2.Device, params: dict) -> dict:
+    """
+    Tap the same element/coordinate 'count' (default 2) times, 'interval' seconds apart (default 0.05),
+    to probe whether a button is missing a double-submit guard.
+
+        {"action":"multi_tap","text":"Submit"}
+        {"action":"multi_tap","coords":[540,1024],"count":3,"interval":0.05}
+    """
+    count = int(params.get("count", 2))
+    interval = float(params.get("interval", 0.05))
+    if count < 2:
+        return {"ok": False, "error": "multi_tap requires 'count' >= 2"}
+    if "text" in params:
+        label = params["text"]
+        cx, cy, err = _label_center(d, label)
+        if err:
+            return err
+    elif "coords" in params:
+        label = None
+        cx, cy = params["coords"]
+    else:
+        return {"ok": False, "error": "multi_tap requires 'text' or 'coords'"}
+    for i in range(count):
+        d.click(cx, cy)
+        if i < count - 1:
+            time.sleep(interval)
+    wait_idle(d)
+    return _apply_post_tap_wait(d, params, {"ok": True, "tapped": label if label is not None else [cx, cy],
+                                            "coords": [cx, cy], "taps": count, "interval": interval,
+                                            "screen": _parse_ui(d)})
+
+
+def action_wait_for_any(d: u2.Device, params: dict) -> dict:
+    """
+    Return as soon as ANY of several labels appears (e.g. success screen vs error toast), instead of
+    sleeping for the slowest case.
+
+        {"action":"wait_for_any","texts":["Plan Trip","Invalid credentials"],"timeout":6}
+        {"action":"wait_for_any","texts":["error","invalid"],"timeout":6,"substring":true}
+    """
+    candidates = params.get("texts", [])
+    if not candidates:
+        return {"ok": False, "error": "wait_for_any requires a 'texts' list"}
+    return _wait_for_labels(d, candidates, float(params.get("timeout", DEFAULT_ELEMENT_TIMEOUT)),
+                            float(params.get("interval", 0.3)), bool(params.get("substring", False)))
+
+
+def action_find_nodes(d: u2.Device, params: dict) -> dict:
+    """
+    List view nodes by class / resource-id / minimum size, INCLUDING unlabeled ones that dump_ui drops.
+    Useful to assert an image-like view is laid out when pixels can't be captured (FLAG_SECURE screens).
+
+        {"action":"find_nodes","className":"ImageView","min_width":600,"min_height":600}
+        {"action":"find_nodes","resourceId":"ticket-container"}     ← substring match
+    """
+    wait_idle(d, timeout=2)
+    want_cls, want_id = params.get("className"), params.get("resourceId")
+    min_w, min_h = int(params.get("min_width", 0)), int(params.get("min_height", 0))
+    nodes = []
+    for node in ET.fromstring(d.dump_hierarchy()).iter():
+        a = node.attrib
+        if a.get("package") == "com.android.systemui":
+            continue
+        cls = a.get("class", "").split(".")[-1]
+        rid = a.get("resource-id", "")
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", a.get("bounds", ""))
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        if (want_cls and want_cls not in cls) or (want_id and want_id not in rid):
+            continue
+        if (x2 - x1) < min_w or (y2 - y1) < min_h:
+            continue
+        nodes.append({"class": cls, "resource_id": rid, "bounds": a.get("bounds", ""),
+                      "width": x2 - x1, "height": y2 - y1})
+    return {"ok": True, "nodes": nodes}
+
+
+def action_open_url(d: u2.Device, params: dict) -> dict:
+    """
+    Open a URL with an Android VIEW intent: the default browser, or a deep link into an app.
+
+        {"action":"open_url","url":"https://example.com/reset?userId=1&token=abc"}
+        {"action":"open_url","url":"...","package":"com.example.app"}   ← only that app may handle it
+
+    'package' restricts intent resolution (-p) so a deep link opens the app, not a browser. The URL is
+    shell-quoted: adb joins argv into one string for the device shell, so an unquoted '&' would cut the
+    URL short and silently drop everything after it.
+    """
+    import shlex
+    url = params.get("url")
+    if not url:
+        return {"ok": False, "error": "open_url requires 'url'"}
+    cmd = ["adb", "shell", "am", "start", "-a", "android.intent.action.VIEW"]
+    if params.get("package"):
+        cmd += ["-p", params["package"]]  # must come before -d
+    cmd += ["-d", shlex.quote(url)]       # -d <url> must stay the LAST argument
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        return {"ok": False, "error": r.stderr.strip() or r.stdout.strip()}
+    time.sleep(2)
+    wait_idle(d)
+    return {"ok": True, "url": url, "screen": _parse_ui(d)}
+
+
+def action_restart_app(d: u2.Device, params: dict) -> dict:
+    """
+    Force-stop and cold-relaunch an app WITHOUT clearing its data or session (unlike reset_app).
+    Use it to make the app reload server state while staying logged in.
+
+        {"action":"restart_app","package":"com.example.app"}
+    """
+    package = params.get("package")
+    if not package:
+        return {"ok": False, "error": "restart_app requires 'package'"}
+    try:
+        d.app_stop(package)
+        time.sleep(1)
+        d.app_start(package)
+        time.sleep(2)
+        wait_idle(d)
+        return {"ok": True, "package": package, "screen": _parse_ui(d)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def action_logcat(d: u2.Device, params: dict) -> dict:
+    """
+    Read recent device log lines (adb logcat -d), e.g. to see why the app crashed or what a failed
+    request logged. Output is capped; filter to keep it short.
+
+        {"action":"logcat","lines":200}
+        {"action":"logcat","lines":300,"filter":"ReactNativeJS","level":"W"}   ← tag/substring, min level V|D|I|W|E|F
+        {"action":"logcat","clear":true}                                       ← empty the buffer first, then run the scenario
+    """
+    if params.get("clear"):
+        r = subprocess.run(["adb", "logcat", "-c"], capture_output=True, text=True, timeout=10)
+        return {"ok": r.returncode == 0, "cleared": r.returncode == 0, **({"error": r.stderr.strip()} if r.returncode else {})}
+    lines = max(1, min(int(params.get("lines", 200)), 2000))
+    level = str(params.get("level", "V")).upper()
+    if level not in ("V", "D", "I", "W", "E", "F"):
+        return {"ok": False, "error": "level must be one of V D I W E F"}
+    cmd = ["adb", "logcat", "-d", "-v", "time", f"*:{level}"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, errors="replace")
+    if r.returncode != 0:
+        return {"ok": False, "error": r.stderr.strip() or "adb logcat failed"}
+    out = r.stdout.splitlines()
+    needle = params.get("filter")
+    if needle:
+        out = [l for l in out if needle.lower() in l.lower()]
+    return {"ok": True, "total_matching": len(out), "lines": out[-lines:]}
+
+
 # ── dispatcher ────────────────────────────────────────────────────────────────
 ACTIONS = {
     "tap":            action_tap,
@@ -1168,9 +1764,17 @@ ACTIONS = {
     "screen_on":      action_screen_on,
     "reset_app":      action_reset_app,
     "uninstall_app":  action_uninstall_app,
+    "launch_app":     action_launch_app,
     "install_app":    action_install_app,
     "tap_selector":   action_tap_selector,
     "set_location":   action_set_location,
+    "long_press":     action_long_press,
+    "multi_tap":      action_multi_tap,
+    "wait_for_any":   action_wait_for_any,
+    "find_nodes":     action_find_nodes,
+    "open_url":       action_open_url,
+    "restart_app":    action_restart_app,
+    "logcat":         action_logcat,
 }
 
 
@@ -1180,10 +1784,15 @@ def main() -> None:
             "ok": False,
             "error": "No action provided. Pass a JSON string as the first argument.",
             "example": 'python tapium.py \'{"action":"dump_ui"}\'',
+            "hint": "Run 'tapium help' for the full action reference.",
         }))
         sys.exit(1)
 
     # Non-JSON subcommands — plain CLI, human-readable output, not JSON-in/out.
+    if sys.argv[1] in ("help", "--help", "-h"):
+        print(__doc__)
+        sys.exit(0)
+
     if sys.argv[1] == "doctor":
         result = run_doctor(verbose=True)
         sys.exit(0 if result["ok"] else 1)

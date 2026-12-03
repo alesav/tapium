@@ -201,3 +201,184 @@ def test_action_uninstall_app_calls_device():
     result = tapium.action_uninstall_app(d, {"package": "com.example.app"})
     assert result["ok"] is True
     assert ("app_uninstall", "com.example.app") in d.calls
+
+
+# ── action_launch_app ─────────────────────────────────────────────────
+# The install-check inside launch_app shells out to `adb` via
+# _installed_packages(); monkeypatched here so these stay hermetic unit
+# tests rather than depending on a real device, consistent with the rest
+# of this file (see module docstring).
+
+def test_action_launch_app_requires_package():
+    result = tapium.action_launch_app(None, {})
+    assert result["ok"] is False
+    assert "requires" in result["error"]
+
+
+def test_action_launch_app_starts_installed_app(monkeypatch):
+    monkeypatch.setattr(tapium, "_installed_packages", lambda: {"com.example.app"})
+    d = FakeDevice()
+    result = tapium.action_launch_app(d, {"package": "com.example.app"})
+    assert result["ok"] is True
+    assert ("app_start", "com.example.app") in d.calls
+
+
+def test_action_launch_app_reports_not_installed(monkeypatch):
+    monkeypatch.setattr(tapium, "_installed_packages", lambda: set())
+    d = FakeDevice()
+    result = tapium.action_launch_app(d, {"package": "com.example.app"})
+    assert result["ok"] is False
+    assert "not installed" in result["error"]
+    assert ("app_start", "com.example.app") not in d.calls
+
+
+def test_action_launch_app_does_not_block_on_installed_packages_check_failure(monkeypatch):
+    # If the pm list packages probe itself blows up, launch_app should still
+    # attempt the launch rather than failing on a diagnostic-only check.
+    def boom():
+        raise RuntimeError("adb not available")
+    monkeypatch.setattr(tapium, "_installed_packages", boom)
+    d = FakeDevice()
+    result = tapium.action_launch_app(d, {"package": "com.example.app"})
+    assert result["ok"] is True
+    assert ("app_start", "com.example.app") in d.calls
+
+
+def test_action_launch_app_wait_for_found(monkeypatch):
+    monkeypatch.setattr(tapium, "_installed_packages", lambda: {"com.example.app"})
+    d = FakeDevice(selector_result=FakeUIObject(exists=True))
+    result = tapium.action_launch_app(d, {"package": "com.example.app", "wait_for": "Home"})
+    assert result["ok"] is True
+
+
+def test_action_launch_app_wait_for_not_found(monkeypatch):
+    monkeypatch.setattr(tapium, "_installed_packages", lambda: {"com.example.app"})
+    d = FakeDevice(selector_result=FakeUIObject(exists=False))
+    result = tapium.action_launch_app(d, {"package": "com.example.app", "wait_for": "Home", "timeout": 0.01})
+    assert result["ok"] is False
+    assert "not found" in result["error"]
+
+
+# ── long_press / multi_tap ────────────────────────────────────────────────────
+
+BUTTON_XML = """<hierarchy>
+  <node text="Hold me" content-desc="" class="android.widget.Button"
+        clickable="true" bounds="[100,200][300,260]" />
+</hierarchy>"""
+
+
+def test_long_press_by_text_holds_at_center_with_default_duration():
+    d = FakeDevice(xml=BUTTON_XML)
+    r = tapium.action_long_press(d, {"text": "Hold me"})
+    assert r["ok"] is True and r["coords"] == [200, 230]
+    assert ("long_click", 200, 230, 3.0) in d.calls
+
+
+def test_long_press_by_coords_and_custom_duration():
+    d = FakeDevice()
+    r = tapium.action_long_press(d, {"coords": [10, 20], "duration": 1.5})
+    assert r["ok"] is True
+    assert ("long_click", 10, 20, 1.5) in d.calls
+
+
+def test_long_press_validation_errors():
+    assert "requires" in tapium.action_long_press(FakeDevice(), {})["error"]
+    assert "not found" in tapium.action_long_press(FakeDevice(), {"text": "x"})["error"]
+
+
+def test_multi_tap_fires_count_clicks(monkeypatch):
+    monkeypatch.setattr(tapium.time, "sleep", lambda s: None)
+    d = FakeDevice(xml=BUTTON_XML)
+    r = tapium.action_multi_tap(d, {"text": "Hold me", "count": 3})
+    assert r["ok"] is True and r["taps"] == 3
+    assert d.calls.count(("click", 200, 230)) == 3
+
+
+def test_multi_tap_requires_count_of_two_or_more():
+    assert "count" in tapium.action_multi_tap(FakeDevice(), {"coords": [1, 1], "count": 1})["error"]
+
+
+# ── post-tap wait ─────────────────────────────────────────────────────────────
+
+def test_tap_wait_for_gates_ok_on_the_wait_outcome(monkeypatch):
+    monkeypatch.setattr(tapium.time, "sleep", lambda s: None)
+    d = FakeDevice(xml=BUTTON_XML)
+    ok = tapium.action_tap(d, {"text": "Hold me", "wait_for": "Hold me", "wait_timeout": 0.1})
+    assert ok["ok"] is True and ok["wait_ok"] is True
+    bad = tapium.action_tap(d, {"text": "Hold me", "wait_for": "Never there", "wait_timeout": 0.05})
+    assert bad["ok"] is False and bad["wait_ok"] is False and "wait_error" in bad
+
+
+# ── wait_for_any ──────────────────────────────────────────────────────────────
+
+def test_wait_for_any_returns_first_match_and_supports_substring():
+    d = FakeDevice(xml=BUTTON_XML)
+    r = tapium.action_wait_for_any(d, {"texts": ["Nope", "Hold me"], "timeout": 1})
+    assert r["ok"] is True and r["matched"] == "Hold me"
+    r = tapium.action_wait_for_any(d, {"texts": ["hold"], "timeout": 1, "substring": True})
+    assert r["ok"] is True
+
+
+def test_wait_for_any_times_out_and_validates(monkeypatch):
+    monkeypatch.setattr(tapium.time, "sleep", lambda s: None)
+    r = tapium.action_wait_for_any(FakeDevice(xml=BUTTON_XML), {"texts": ["Nope"], "timeout": 0})
+    assert r["ok"] is False and "Nope" in r["error"]
+    assert "texts" in tapium.action_wait_for_any(FakeDevice(), {})["error"]
+
+
+# ── find_nodes ────────────────────────────────────────────────────────────────
+
+def test_find_nodes_includes_unlabeled_views_and_filters_by_size():
+    xml = """<hierarchy>
+      <node class="android.widget.ImageView" resource-id="app:id/ticket" bounds="[0,0][700,700]" package="app"/>
+      <node class="android.widget.ImageView" resource-id="app:id/icon" bounds="[0,0][50,50]" package="app"/>
+      <node class="android.widget.TextView" bounds="[0,0][900,100]" package="com.android.systemui"/>
+    </hierarchy>"""
+    d = FakeDevice(xml=xml)
+    r = tapium.action_find_nodes(d, {"className": "ImageView", "min_width": 600})
+    assert [n["resource_id"] for n in r["nodes"]] == ["app:id/ticket"]
+    assert tapium.action_find_nodes(d, {"resourceId": "icon"})["nodes"][0]["width"] == 50
+
+
+# ── open_url / restart_app / logcat ───────────────────────────────────────────
+
+def test_open_url_shell_quotes_the_url_so_ampersands_survive(monkeypatch):
+    seen = {}
+
+    class R:
+        returncode, stdout, stderr = 0, "", ""
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        return R()
+
+    monkeypatch.setattr(tapium.subprocess, "run", fake_run)
+    monkeypatch.setattr(tapium.time, "sleep", lambda s: None)
+    r = tapium.action_open_url(FakeDevice(), {"url": "https://x.io/r?a=1&b=2", "package": "com.x"})
+    assert r["ok"] is True
+    cmd = seen["cmd"]
+    assert cmd[-2] == "-d" and cmd[-1] == "'https://x.io/r?a=1&b=2'"   # -d <url> last, URL quoted
+    assert cmd.index("-p") < cmd.index("-d")
+    assert "requires" in tapium.action_open_url(FakeDevice(), {})["error"]
+
+
+def test_restart_app_stops_then_starts_without_clearing(monkeypatch):
+    monkeypatch.setattr(tapium.time, "sleep", lambda s: None)
+    d = FakeDevice()
+    r = tapium.action_restart_app(d, {"package": "com.x"})
+    assert r["ok"] is True
+    assert ("app_stop", "com.x") in d.calls and ("app_start", "com.x") in d.calls
+    assert not any(c[0] == "app_clear" for c in d.calls)
+    assert "requires" in tapium.action_restart_app(d, {})["error"]
+
+
+def test_logcat_filters_tails_and_validates_level(monkeypatch):
+    class R:
+        returncode, stderr = 0, ""
+        stdout = "a ReactNativeJS boom\nb other\nc ReactNativeJS again\n"
+
+    monkeypatch.setattr(tapium.subprocess, "run", lambda cmd, **kw: R())
+    r = tapium.action_logcat(FakeDevice(), {"filter": "reactnativejs", "lines": 1, "level": "w"})
+    assert r["ok"] is True and r["total_matching"] == 2 and r["lines"] == ["c ReactNativeJS again"]
+    assert tapium.action_logcat(FakeDevice(), {"level": "Z"})["ok"] is False
+    assert tapium.action_logcat(FakeDevice(), {"clear": True})["cleared"] is True

@@ -28,7 +28,18 @@ on PATH. (If installing from this repo instead of PyPI: `pip install -e .`)
 
 1. Settings → About phone → tap "Build number" 7 times (enables Developer Options)
 2. Settings → Developer options → turn on "USB debugging"
-3. Connect the phone via USB and tap "Allow" on the "Allow USB debugging?" prompt
+3. Also turn on "Install via USB" in Developer options — needed for
+   `install_app` when installing from a local APK (`apk_path`); not
+   required for the Play Store install flow (`name`). Some OEM skins
+   (e.g. MIUI) enforce this more strictly than stock Android and will
+   silently fail `adb install` without it.
+4. Also turn on "USB debugging (Security settings)" if present (Samsung
+   and some other OEMs) — a separate toggle from plain "USB debugging",
+   further down the Developer options list. Needed for `uiautomator2`
+   itself to get full permissions, and for actions like `set_location`
+   that depend on ADB being allowed to grant app permissions/change
+   security-sensitive settings.
+5. Connect the phone via USB and tap "Allow" on the "Allow USB debugging?" prompt
 
 ## 4. Run setup
 
@@ -71,8 +82,8 @@ tapium '{"action":"input_text","field":"Email","text":"hello@example.com"}'
 Exit code is `0` when `"ok": true`, `1` when `"ok": false` — safe to check
 in a script or agent loop without parsing JSON just to know success/failure.
 
-Full action reference: see the module docstring in `tapium.py`, or the
-`README.md` in this repo.
+Full action reference: run `tapium help` (works anywhere, no repo checkout
+needed), or see the module docstring in `tapium.py` / `README.md` in this repo.
 
 ## Troubleshooting quick reference
 
@@ -82,3 +93,5 @@ Full action reference: see the module docstring in `tapium.py`, or the
 | `tapium doctor` shows "no devices found" | Re-check USB debugging is enabled and the cable supports data (not charge-only) |
 | Device shows "unauthorized" | Look at the phone screen for the debugging prompt and tap Allow |
 | `uiautomator2 agent` check fails after device connects | Run `tapium setup` again — it re-runs `uiautomator2 init` |
+| Permission-related failures (`set_location`, install prompts not auto-dismissing, etc.) on Samsung/some OEMs | Turn on "USB debugging (Security settings)" in Developer options — separate from plain "USB debugging" |
+| `install_app` with `apk_path` fails/hangs | Turn on "Install via USB" in Developer options (not needed for the Play Store `name` flow) |

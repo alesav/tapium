@@ -60,6 +60,12 @@ class FakeDevice:
     def click(self, x, y):
         self.calls.append(("click", x, y))
 
+    def long_click(self, x, y, duration=0.5):
+        self.calls.append(("long_click", x, y, duration))
+
+    def app_stop(self, package):
+        self.calls.append(("app_stop", package))
+
     def send_keys(self, text):
         self.calls.append(("send_keys", text))
 

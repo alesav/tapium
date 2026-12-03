@@ -93,9 +93,12 @@ tapium '{"action":"wait_for","text":"Welcome back","timeout":15}'
 Every call prints one JSON object to stdout and exits `0` on success
 (`"ok": true`) or `1` on failure (`"ok": false, "error": "..."`).
 
-See the module docstring in `tapium.py` for the full action reference,
-`examples/` for a worked example of wiring this into an agent loop, and
-[USE_CASES.md](USE_CASES.md) for two complete real-world patterns.
+Run `tapium help` (or `--help`/`-h`) any time for the full action
+reference — same content as the module docstring in `tapium.py`, but
+available straight from the installed command with no repo checkout
+needed. `examples/` has a worked example of wiring this into an agent
+loop, and [USE_CASES.md](USE_CASES.md) covers two complete real-world
+patterns.
 
 ## Pairing with a backend API
 
