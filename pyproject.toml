@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tapium"
-version = "0.2.0"
+version = "0.2.1"
 description = "Single-file, AI-agent-friendly controller for driving a real Android device over USB/ADB"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
 ]
 dependencies = [
-    "uiautomator2>=3.4.0",
+    "uiautomator2>=3.4.0,<3.8",  # 3.8 stopped bundling the on-device agent apk: `tapium setup` fails
 ]
 
 [project.urls]

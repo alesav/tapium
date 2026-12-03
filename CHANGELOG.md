@@ -5,6 +5,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-03
+
+### Fixed
+- Pin `uiautomator2<3.8`: 3.8.0 no longer bundles the on-device agent apk, so `tapium setup` / `uiautomator2 init` failed on every fresh install.
+- CI: ruff rule set pinned explicitly so a newer ruff can't break lint.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

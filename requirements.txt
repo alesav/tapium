@@ -1,1 +1,1 @@
-uiautomator2>=3.4.0
+uiautomator2>=3.4.0,<3.8
